@@ -1,0 +1,128 @@
+name: Deploy POC-Paxie
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: self-hosted
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+        with:
+          clean: true
+
+      - name: Create .env for Docker Compose
+        run: |
+          cat > .env <<EOF
+          POSTGRES_USER=${{ secrets.POSTGRES_USER }}
+          POSTGRES_PASSWORD=${{ secrets.POSTGRES_PASSWORD }}
+          JWT_SECRET=${{ secrets.JWT__SECRET }}
+          EOF
+          chmod 600 .env
+
+      - name: Copy secret files
+        run: |
+          # Place agentic-rag.env and nginx.conf in SECRETS_DIR on your runner VM
+          SECRETS_DIR="${{ vars.SECRETS_DIR }}"
+          for f in "$SECRETS_DIR/agentic-rag.env" "$SECRETS_DIR/nginx.conf"; do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: Required secret file not found: $f"
+              exit 1
+            fi
+          done
+          cp "$SECRETS_DIR/agentic-rag.env" ./Agentic-RAG-Api/.env
+          cp "$SECRETS_DIR/nginx.conf" ./nginx/nginx.conf
+
+      - name: Save current images for rollback
+        run: |
+          docker tag paxie-prod-backend:latest paxie-prod-backend:rollback || true
+          docker tag paxie-prod-frontend:latest paxie-prod-frontend:rollback || true
+          docker tag paxie-prod-nginx-proxy:latest paxie-prod-nginx-proxy:rollback || true
+          docker tag paxie-prod-python-ai:latest paxie-prod-python-ai:rollback || true
+
+      - name: Build and deploy
+        run: |
+          docker compose -f docker-compose.prod.yml build backend python-ai frontend nginx-proxy
+          docker compose -f docker-compose.prod.yml up -d backend python-ai frontend nginx-proxy
+
+      - name: Health check
+        id: health_check
+        run: |
+          echo "Waiting for services to start..."
+
+          # Check container states first
+          docker compose -f docker-compose.prod.yml ps
+          if docker compose -f docker-compose.prod.yml ps | grep -E 'restarting|exited'; then
+            echo "ERROR: One or more containers are in a bad state"
+            docker compose -f docker-compose.prod.yml logs --tail=50
+            exit 1
+          fi
+
+          # Health check: Backend (via nginx)
+          echo "Checking backend..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8090/api/AgentSystemPrompts || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Backend is healthy (HTTP $STATUS)"
+              break
+            fi
+            if [ "$i" = "12" ]; then
+              echo "ERROR: Backend health check failed after 60s (HTTP $STATUS)"
+              docker compose -f docker-compose.prod.yml logs backend --tail=50
+              exit 1
+            fi
+            echo "Attempt $i/12: Backend returned HTTP $STATUS, retrying in 5s..."
+            sleep 5
+          done
+
+          # Health check: Python AI (via nginx)
+          # Note: python-ai has a 20s startup delay built into its command
+          echo "Checking Python AI service..."
+          for i in $(seq 1 12); do
+            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8090/ai/ || echo "000")
+            if [ "$STATUS" = "200" ]; then
+              echo "Python AI is healthy (HTTP $STATUS)"
+              break
+            fi
+            if [ "$i" = "12" ]; then
+              echo "ERROR: Python AI health check failed after 60s (HTTP $STATUS)"
+              docker compose -f docker-compose.prod.yml logs python-ai --tail=50
+              exit 1
+            fi
+            echo "Attempt $i/12: Python AI returned HTTP $STATUS, retrying in 5s..."
+            sleep 5
+          done
+
+          # Health check: Frontend (via nginx)
+          echo "Checking frontend..."
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://localhost:8090/ || echo "000")
+          if [ "$STATUS" = "200" ]; then
+            echo "Frontend is healthy (HTTP $STATUS)"
+          else
+            echo "WARNING: Frontend returned HTTP $STATUS"
+          fi
+
+          echo "All health checks passed."
+
+      - name: Rollback on failure
+        if: failure() && steps.health_check.outcome == 'failure'
+        run: |
+          echo "Health check failed - rolling back to previous images..."
+          docker compose -f docker-compose.prod.yml stop backend python-ai frontend nginx-proxy
+          docker tag paxie-prod-backend:rollback paxie-prod-backend:latest || true
+          docker tag paxie-prod-frontend:rollback paxie-prod-frontend:latest || true
+          docker tag paxie-prod-nginx-proxy:rollback paxie-prod-nginx-proxy:latest || true
+          docker tag paxie-prod-python-ai:rollback paxie-prod-python-ai:latest || true
+          docker compose -f docker-compose.prod.yml up -d backend python-ai frontend nginx-proxy
+          echo "Rollback completed - previous images redeployed."
+
+      - name: Cleanup
+        if: always()
+        run: |
+          docker image prune -f
+          # docker volume prune -f
+          # docker builder prune -f

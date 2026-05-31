@@ -1,0 +1,136 @@
+# ============================================
+# N-PAX Ragelicious - Local Development
+# Port: 8090 | DB exposed on 6024
+# ============================================
+
+services:
+  # ============================================
+  # PostgreSQL with pgvector
+  # ============================================
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: npax-postgres-locals
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: langchain
+      POSTGRES_PASSWORD: langchain
+      POSTGRES_DB: NpaxChatAssistant
+    ports:
+      - "6024:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sh:/docker-entrypoint-initdb.d/init-db.sh
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langchain -d NpaxChatAssistant"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 5
+    networks:
+      - npax-network
+
+  # ============================================
+  # ASP.NET Backend API
+  # ============================================
+  backend:
+    build:
+      context: ./ASP.NET-Proof-of-Concept/NPaxAIChatAssistant.Api
+      dockerfile: ../Dockerfile
+    container_name: npax-dotnet-local
+    restart: unless-stopped
+    ports:
+      - "5000:5000"
+    environment:
+      ASPNETCORE_URLS: http://+:5000
+      ASPNETCORE_ENVIRONMENT: Development
+      ConnectionStrings__DefaultConnection: "Host=postgres;Port=5432;Database=NpaxChatAssistant;Username=langchain;Password=langchain"
+      ConnectionStrings__IdentityConnection: "Host=postgres;Port=5432;Database=NpaxIdentity;Username=langchain;Password=langchain"
+      ConnectionStrings__UserIdentityConnection: "Host=postgres;Port=5432;Database=NpaxIdentity;Username=langchain;Password=langchain"
+      Jwt__Secret: ${JWT_SECRET}
+      Jwt__Issuer: "http://localhost:8090"
+      Jwt__Audience: "http://localhost:8090"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - npax-network
+
+  # ============================================
+  # Python Agentic RAG API
+  # ============================================
+  python-ai:
+    build:
+      context: ./Agentic-RAG-Api
+      dockerfile: Dockerfile
+    command: uvicorn src.main:app --host 0.0.0.0 --port 8000
+    container_name: npax-python-local
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./Agentic-RAG-Api/.env
+    environment:
+      DATABASE_HOST: postgres
+      DATABASE_PORT: "5432"
+      DATABASE_NAME: NpaxChatAssistant
+      DATABASE_USER: langchain
+      DATABASE_PASSWORD: langchain
+      DOTNET_API_URL: http://backend:5000
+      POSTGRES_CONNECTION: "postgresql+psycopg://langchain:langchain@postgres:5432/NpaxChatAssistant"
+      VECTOR_POSTGRES_CONNECTION: "postgresql+psycopg://langchain:langchain@postgres:5432/DocumentIngestion"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      backend:
+        condition: service_started
+    networks:
+      - npax-network
+
+  # ============================================
+  # React Frontend (Vite dev server with HMR)
+  # ============================================
+  frontend:
+    build:
+      context: ./Paxie-Frontend
+      dockerfile: dockerfile.dev
+    container_name: npax-frontend-locals
+    restart: unless-stopped
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_URL: ""
+      VITE_AI_URL: "/ai"
+    volumes:
+      - ./Paxie-Frontend:/app
+      - /app/node_modules
+    depends_on:
+      backend:
+        condition: service_started
+    networks:
+      - npax-network
+
+  # ============================================
+  # Nginx Reverse Proxy (single entry point)
+  # ============================================
+  nginx-proxy:
+    build:
+      context: ./nginx
+      dockerfile: Dockerfile
+    container_name: npax-nginx-local
+    restart: unless-stopped
+    ports:
+      - "8090:80"
+    depends_on:
+      - frontend
+      - backend
+      - python-ai
+    networks:
+      - npax-network
+
+volumes:
+  postgres_data:
+    driver: local
+
+networks:
+  npax-network:
+    driver: bridge
